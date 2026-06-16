@@ -1,0 +1,484 @@
+const express = require('express');
+const path = require('path');
+const Database = require('better-sqlite3');
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Connect directly to your existing database file located inside the same folder
+const db = new Database(path.join(__dirname, 'hms.db'), { verbose: console.log });
+
+// Middleware configurations
+app.use(express.json());
+app.use(express.static(path.join(__dirname))); // Serve all your front-end assets directly
+
+// ==========================================
+// 1. API ROUTE: READ PIPELINE (Dashboard View)
+// ==========================================
+app.get('/api/doctor-dashboard/:id', (req, res) => {
+    const doctorId = req.params.id;
+
+    try {
+        // Query profile data out of your exact DOCTOR table column layout
+        const doctorStatement = db.prepare('SELECT * FROM DOCTOR WHERE D_ID = ?');
+        const doctor = doctorStatement.get(doctorId);
+
+        if (!doctor) {
+            return res.status(404).json({ error: 'Doctor record not located.' });
+        }
+
+        // SQL Relational JOIN linking your APPOINTMENT columns up with matching PATIENT data keys
+        const appointmentStatement = db.prepare(`
+            SELECT a.AID, a.APPOINTMENT_TIME, a.APPOINTMENT_VISIT_TYPE, a.APPOINTMENT_STATUS, a.PATIENT_ID,
+                   p.PATIENT_FIRSTNAME, p.PATIENT_LASTNAME
+            FROM APPOINTMENT a
+            JOIN PATIENT p ON a.PATIENT_ID = p.PID
+            WHERE a.DOCTOR_ID = ?
+            ORDER BY a.APPOINTMENT_TIME ASC
+        `);
+        const appointments = appointmentStatement.all(doctorId);
+
+        // Return combined JSON data payloads to client browser context
+        res.json({ doctor, appointments });
+    } catch (err) {
+        console.error('Database query structural exception:', err);
+        res.status(500).json({ error: 'Internal server query pipeline failed.' });
+    }
+});
+
+// ==========================================
+// 2. API ROUTE: WRITE PIPELINE (Prescription Commit)
+// ==========================================
+app.post('/api/save-prescription', (req, res) => {
+    const data = req.body;
+
+    // Use an atomic transaction block to guarantee data integrity across both table states
+    const executePrescriptionTx = db.transaction((p) => {
+        // SQL Statement matching your finalized PRESCRIPTION table columns perfectly
+        const insertPrescription = db.prepare(`
+            INSERT INTO PRESCRIPTION (APPOINTMENT_ID, PATIENT_ID, DOCTOR_ID, SYMPTOMS, MEDICINE_NAME, MEDICINE_DOSAGE, MEDICINE_FREQUENCY, MEDICINE_DURATION)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        
+        const symptomsCombined = p.diagnosis ? `Diagnosis: ${p.diagnosis}. Symptoms: ${p.symptoms}` : p.symptoms;
+        
+        insertPrescription.run(
+            p.appointment_id, 
+            p.patient_id, 
+            p.doctor_id, 
+            symptomsCombined, 
+            p.medicine_name, 
+            p.dosage, 
+            p.frequency, 
+            p.duration
+        );
+
+        // Update the corresponding APPOINTMENT status column to reflect completion state
+        const updateAppointmentStatus = db.prepare(`
+            UPDATE APPOINTMENT 
+            SET APPOINTMENT_STATUS = 'COMPLETED' 
+            WHERE AID = ?
+        `);
+        updateAppointmentStatus.run(p.appointment_id);
+    });
+
+    try {
+        executePrescriptionTx(data);
+        res.sendStatus(200); // Send success header back to UI
+    } catch (err) {
+        console.error('Database transaction failure processing record write:', err);
+        res.status(500).json({ error: 'Database transaction crashed or was dropped.' });
+    }
+});
+
+// ==========================================
+// 4. API ROUTES FOR PATIENTS, SCHEDULING, AND BILLING
+// ==========================================
+
+// Add Patient Route
+app.post('/api/add-patient', (req, res) => {
+    const { firstname, lastname, dob, gender, bloodgroup, address, phno } = req.body;
+    try {
+        const stmt = db.prepare(`
+            INSERT INTO PATIENT (PATIENT_FIRSTNAME, PATIENT_LASTNAME, PATIENT_DOB, PATIENT_GENDER, PATIENT_BLOODGROUP, PATIENT_ADDRESS, PATIENT_PHNO)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        const info = stmt.run(firstname, lastname, dob, gender, bloodgroup, address, phno);
+        res.status(200).json({ success: true, id: info.lastInsertRowid });
+    } catch (err) {
+        console.error('Failed to add patient:', err);
+        res.status(500).json({ error: 'Failed to add patient record.' });
+    }
+});
+
+// Get all Patients
+app.get('/api/patients', (req, res) => {
+    try {
+        const patients = db.prepare('SELECT * FROM PATIENT').all();
+        res.json(patients);
+    } catch (err) {
+        console.error('Failed to retrieve patients:', err);
+        res.status(500).json({ error: 'Failed to retrieve patients.' });
+    }
+});
+
+// Get all Doctors
+app.get('/api/doctors', (req, res) => {
+    try {
+        const doctors = db.prepare('SELECT * FROM DOCTOR').all();
+        res.json(doctors);
+    } catch (err) {
+        console.error('Failed to retrieve doctors:', err);
+        res.status(500).json({ error: 'Failed to retrieve doctors.' });
+    }
+});
+
+// Schedule a new Appointment
+app.post('/api/add-appointment', (req, res) => {
+    const { patient_id, doctor_id, appointment_date, appointment_time, appointment_visit_type } = req.body;
+    try {
+        const stmt = db.prepare(`
+            INSERT INTO APPOINTMENT (PATIENT_ID, DOCTOR_ID, APPOINTMENT_DATE, APPOINTMENT_TIME, APPOINTMENT_VISIT_TYPE, APPOINTMENT_STATUS)
+            VALUES (?, ?, ?, ?, ?, 'SCHEDULED')
+        `);
+        const info = stmt.run(patient_id, doctor_id, appointment_date, appointment_time, appointment_visit_type);
+        res.status(200).json({ success: true, id: info.lastInsertRowid });
+    } catch (err) {
+        console.error('Failed to schedule appointment:', err);
+        res.status(500).json({ error: 'Failed to schedule appointment.' });
+    }
+});
+
+// Get all Appointments (with patient/doctor info joined)
+app.get('/api/appointments', (req, res) => {
+    try {
+        const appointments = db.prepare(`
+            SELECT a.AID, a.APPOINTMENT_DATE, a.APPOINTMENT_TIME, a.APPOINTMENT_VISIT_TYPE, a.APPOINTMENT_STATUS,
+                   p.PID as PATIENT_ID, p.PATIENT_FIRSTNAME, p.PATIENT_LASTNAME,
+                   d.D_ID as DOCTOR_ID, d.DOCTOR_FIRSTNAME, d.DOCTOR_LASTNAME
+            FROM APPOINTMENT a
+            JOIN PATIENT p ON a.PATIENT_ID = p.PID
+            JOIN DOCTOR d ON a.DOCTOR_ID = d.D_ID
+            ORDER BY a.AID DESC
+        `).all();
+        res.json(appointments);
+    } catch (err) {
+        console.error('Failed to retrieve appointments:', err);
+        res.status(500).json({ error: 'Failed to retrieve appointments.' });
+    }
+});
+
+// Generate invoice
+app.post('/api/add-bill', (req, res) => {
+    const { patient_id, appointment_id, consultation_charges, lab_charges, medicine_charges, total_amount, payment_method, payment_status } = req.body;
+    try {
+        const stmt = db.prepare(`
+            INSERT INTO BILLS (PATIENT_ID, APPOINTMENT_ID, BILL_DATE, CONSULTATION_CHARGES, LAB_CHARGES, MEDICINE_CHARGES, TOTAL_AMOUNT, PAYMENT_METHOD, PAYMENT_STATUS)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const billDate = Date.now();
+        const info = stmt.run(patient_id, appointment_id, billDate, consultation_charges, lab_charges, medicine_charges, total_amount, payment_method, payment_status);
+        res.status(200).json({ success: true, id: info.lastInsertRowid });
+    } catch (err) {
+        console.error('Failed to generate invoice:', err);
+        res.status(500).json({ error: 'Failed to generate invoice.' });
+    }
+});
+
+// Get all Bills
+app.get('/api/bills', (req, res) => {
+    try {
+        const bills = db.prepare(`
+            SELECT b.*, 
+                   p.PATIENT_FIRSTNAME, p.PATIENT_LASTNAME,
+                   a.APPOINTMENT_DATE
+            FROM BILLS b
+            JOIN PATIENT p ON b.PATIENT_ID = p.PID
+            JOIN APPOINTMENT a ON b.APPOINTMENT_ID = a.AID
+            ORDER BY b.BILL_ID DESC
+        `).all();
+        res.json(bills);
+    } catch (err) {
+        console.error('Failed to retrieve bills:', err);
+        res.status(500).json({ error: 'Failed to retrieve bills.' });
+    }
+});
+
+// Patient dashboard metadata fetch
+app.get('/api/patient-dashboard/:id', (req, res) => {
+    const patientId = req.params.id;
+    try {
+        const patient = db.prepare('SELECT * FROM PATIENT WHERE PID = ?').get(patientId);
+        if (!patient) {
+            return res.status(404).json({ error: 'Patient profile not found.' });
+        }
+        const appointments = db.prepare(`
+            SELECT a.*, d.DOCTOR_FIRSTNAME, d.DOCTOR_LASTNAME, d.DOCTOR_SPECIALIZATION
+            FROM APPOINTMENT a
+            JOIN DOCTOR d ON a.DOCTOR_ID = d.D_ID
+            WHERE a.PATIENT_ID = ?
+            ORDER BY a.APPOINTMENT_DATE DESC, a.APPOINTMENT_TIME DESC
+        `).all(patientId);
+        const prescriptions = db.prepare(`
+            SELECT pr.*, d.DOCTOR_FIRSTNAME, d.DOCTOR_LASTNAME, d.DOCTOR_SPECIALIZATION, a.APPOINTMENT_DATE
+            FROM PRESCRIPTION pr
+            JOIN DOCTOR d ON pr.DOCTOR_ID = d.D_ID
+            JOIN APPOINTMENT a ON pr.APPOINTMENT_ID = a.AID
+            WHERE pr.PATIENT_ID = ?
+            ORDER BY pr.PRESCRIPTION_ID DESC
+        `).all(patientId);
+        const bills = db.prepare(`
+            SELECT b.*, a.APPOINTMENT_DATE
+            FROM BILLS b
+            JOIN APPOINTMENT a ON b.APPOINTMENT_ID = a.AID
+            WHERE b.PATIENT_ID = ?
+            ORDER BY b.BILL_ID DESC
+        `).all(patientId);
+        res.json({ patient, appointments, prescriptions, bills });
+    } catch (err) {
+        console.error('Failed to load patient dashboard:', err);
+        res.status(500).json({ error: 'Failed to load patient portal data.' });
+    }
+});
+
+// Fetch prescription details by appointment ID
+app.get('/api/prescription-by-appointment/:apptId', (req, res) => {
+    const apptId = req.params.apptId;
+    try {
+        const prescription = db.prepare(`
+            SELECT pr.*, d.DOCTOR_FIRSTNAME, d.DOCTOR_LASTNAME, d.DOCTOR_SPECIALIZATION
+            FROM PRESCRIPTION pr
+            JOIN DOCTOR d ON pr.DOCTOR_ID = d.D_ID
+            WHERE pr.APPOINTMENT_ID = ?
+        `).get(apptId);
+        res.json(prescription || null);
+    } catch (err) {
+        console.error('Failed to fetch prescription:', err);
+        res.status(500).json({ error: 'Failed to retrieve prescription.' });
+    }
+});
+
+// Fetch detailed billing invoice metadata for PDF export
+app.get('/api/bill-invoice-details/:billId', (req, res) => {
+    const billId = req.params.billId;
+    try {
+        const billDetails = db.prepare(`
+            SELECT b.*,
+                   p.PATIENT_FIRSTNAME, p.PATIENT_LASTNAME, p.PATIENT_PHNO, p.PATIENT_DOB, p.PATIENT_BLOODGROUP, p.PATIENT_ADDRESS,
+                   a.APPOINTMENT_DATE, a.APPOINTMENT_TIME, a.APPOINTMENT_VISIT_TYPE,
+                   d.DOCTOR_FIRSTNAME, d.DOCTOR_LASTNAME, d.DOCTOR_SPECIALIZATION,
+                   pr.SYMPTOMS as PRESCRIPTION_SYMPTOMS, pr.MEDICINE_NAME, pr.MEDICINE_DOSAGE, pr.MEDICINE_FREQUENCY, pr.MEDICINE_DURATION
+            FROM BILLS b
+            JOIN PATIENT p ON b.PATIENT_ID = p.PID
+            JOIN APPOINTMENT a ON b.APPOINTMENT_ID = a.AID
+            JOIN DOCTOR d ON a.DOCTOR_ID = d.D_ID
+            LEFT JOIN PRESCRIPTION pr ON b.APPOINTMENT_ID = pr.APPOINTMENT_ID
+            WHERE b.BILL_ID = ?
+        `).get(billId);
+        
+        if (!billDetails) {
+            return res.status(404).json({ error: 'Invoice not found.' });
+        }
+        res.json(billDetails);
+    } catch (err) {
+        console.error('Failed to retrieve invoice details:', err);
+        res.status(500).json({ error: 'Failed to retrieve invoice details.' });
+    }
+});
+
+// ==========================================
+// 5. ADMIN API ROUTES — Doctor Management
+// ==========================================
+
+// Create a new Doctor (Admin only)
+app.post('/api/admin/create-doctor', (req, res) => {
+    const { firstname, lastname, specialization, phone, availability, password } = req.body;
+
+    if (!firstname || !lastname || !specialization || !phone || !availability || !password) {
+        return res.status(400).json({ error: 'All fields are required to register a doctor.' });
+    }
+
+    try {
+        // Check if DOCTOR table has a DOCTOR_PASSWORD column; add it if missing (idempotent)
+        const cols = db.prepare("PRAGMA table_info(DOCTOR)").all().map(c => c.name);
+        if (!cols.includes('DOCTOR_PASSWORD')) {
+            db.prepare("ALTER TABLE DOCTOR ADD COLUMN DOCTOR_PASSWORD TEXT").run();
+        }
+
+        const stmt = db.prepare(`
+            INSERT INTO DOCTOR (DOCTOR_FIRSTNAME, DOCTOR_LASTNAME, DOCTOR_SPECIALIZATION, DOCTOR_AVAILABILITY, DOCTOR_PHNO, DOCTOR_PASSWORD)
+            VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        const info = stmt.run(firstname, lastname, specialization, availability, phone, password);
+        res.status(200).json({ success: true, id: info.lastInsertRowid });
+    } catch (err) {
+        console.error('Failed to create doctor:', err);
+        res.status(500).json({ error: 'Failed to register doctor record.' });
+    }
+});
+
+// Delete a Doctor by ID (Admin only)
+app.delete('/api/admin/delete-doctor/:id', (req, res) => {
+    const doctorId = req.params.id;
+    try {
+        const result = db.prepare('DELETE FROM DOCTOR WHERE D_ID = ?').run(doctorId);
+        if (result.changes === 0) {
+            return res.status(404).json({ error: 'Doctor not found.' });
+        }
+        res.status(200).json({ success: true });
+    } catch (err) {
+        console.error('Failed to delete doctor:', err);
+        res.status(500).json({ error: 'Failed to delete doctor record.' });
+    }
+});
+
+// Admin: Doctor login verification (for doctor-login page)
+app.post('/api/admin/verify-doctor-login', (req, res) => {
+    const { doctor_id, password } = req.body;
+    try {
+        const cols = db.prepare("PRAGMA table_info(DOCTOR)").all().map(c => c.name);
+        if (!cols.includes('DOCTOR_PASSWORD')) {
+            const doctor = db.prepare('SELECT * FROM DOCTOR WHERE D_ID = ?').get(doctor_id);
+            if (doctor) return res.json({ success: true, doctor });
+            return res.status(401).json({ error: 'Invalid credentials.' });
+        }
+        const doctor = db.prepare('SELECT * FROM DOCTOR WHERE D_ID = ? AND DOCTOR_PASSWORD = ?').get(doctor_id, password);
+        if (doctor) {
+            res.json({ success: true, doctor });
+        } else {
+            res.status(401).json({ error: 'Invalid Doctor ID or password.' });
+        }
+    } catch (err) {
+        console.error('Doctor login check failed:', err);
+        res.status(500).json({ error: 'Login verification failed.' });
+    }
+});
+
+// ==========================================
+// 6. ADMIN API ROUTES — Patient Management
+// ==========================================
+
+// Delete a Patient by ID (Admin only)
+app.delete('/api/admin/delete-patient/:id', (req, res) => {
+    const patientId = req.params.id;
+    try {
+        const result = db.prepare('DELETE FROM PATIENT WHERE PID = ?').run(patientId);
+        if (result.changes === 0) {
+            return res.status(404).json({ error: 'Patient not found.' });
+        }
+        res.status(200).json({ success: true });
+    } catch (err) {
+        console.error('Failed to delete patient:', err);
+        res.status(500).json({ error: 'Failed to delete patient record.' });
+    }
+});
+
+// ==========================================
+// 7. ADMIN API ROUTES — Receptionist Management
+// ==========================================
+
+// Ensure RECEPTIONIST table exists (idempotent migration)
+function ensureReceptionistTable() {
+    db.prepare(`
+        CREATE TABLE IF NOT EXISTS RECEPTIONIST (
+            RID           INTEGER PRIMARY KEY AUTOINCREMENT,
+            RECEP_NAME     TEXT NOT NULL,
+            RECEP_USERNAME TEXT NOT NULL UNIQUE,
+            RECEP_PASSWORD TEXT NOT NULL,
+            RECEP_PHNO     TEXT
+        )
+    `).run();
+}
+ensureReceptionistTable();
+
+// Get all Receptionists
+app.get('/api/admin/receptionists', (req, res) => {
+    try {
+        ensureReceptionistTable();
+        const list = db.prepare('SELECT RID, RECEP_NAME, RECEP_USERNAME, RECEP_PHNO FROM RECEPTIONIST ORDER BY RID DESC').all();
+        res.json(list);
+    } catch (err) {
+        console.error('Failed to get receptionists:', err);
+        res.status(500).json({ error: 'Failed to retrieve receptionists.' });
+    }
+});
+
+// Create Receptionist
+app.post('/api/admin/create-receptionist', (req, res) => {
+    const { name, username, password, phone } = req.body;
+    if (!name || !username || !password) {
+        return res.status(400).json({ error: 'Name, username, and password are required.' });
+    }
+    try {
+        ensureReceptionistTable();
+        // Check for duplicate username
+        const existing = db.prepare('SELECT RID FROM RECEPTIONIST WHERE RECEP_USERNAME = ?').get(username);
+        if (existing) {
+            return res.status(409).json({ error: `Username "${username}" is already taken. Choose a different one.` });
+        }
+        const stmt = db.prepare(`
+            INSERT INTO RECEPTIONIST (RECEP_NAME, RECEP_USERNAME, RECEP_PASSWORD, RECEP_PHNO)
+            VALUES (?, ?, ?, ?)
+        `);
+        const info = stmt.run(name, username, password, phone || null);
+        res.status(200).json({ success: true, id: info.lastInsertRowid });
+    } catch (err) {
+        console.error('Failed to create receptionist:', err);
+        res.status(500).json({ error: 'Failed to create receptionist account.' });
+    }
+});
+
+// Delete Receptionist by ID
+app.delete('/api/admin/delete-receptionist/:id', (req, res) => {
+    const rid = req.params.id;
+    try {
+        ensureReceptionistTable();
+        const result = db.prepare('DELETE FROM RECEPTIONIST WHERE RID = ?').run(rid);
+        if (result.changes === 0) {
+            return res.status(404).json({ error: 'Receptionist not found.' });
+        }
+        res.status(200).json({ success: true });
+    } catch (err) {
+        console.error('Failed to delete receptionist:', err);
+        res.status(500).json({ error: 'Failed to delete receptionist account.' });
+    }
+});
+
+// Verify Receptionist Login (used by receptionist-login page)
+app.post('/api/admin/verify-receptionist-login', (req, res) => {
+    const { username, password } = req.body;
+    try {
+        ensureReceptionistTable();
+        // First check DB accounts
+        const recep = db.prepare('SELECT * FROM RECEPTIONIST WHERE RECEP_USERNAME = ? AND RECEP_PASSWORD = ?').get(username, password);
+        if (recep) {
+            return res.json({ success: true, name: recep.RECEP_NAME });
+        }
+        // Fallback: legacy hardcoded account (receptionist / receptionist123)
+        if (username === 'receptionist' && password === 'receptionist123') {
+            return res.json({ success: true, name: 'Receptionist' });
+        }
+        res.status(401).json({ error: 'Invalid username or password.' });
+    } catch (err) {
+        console.error('Receptionist login check failed:', err);
+        res.status(500).json({ error: 'Login verification failed.' });
+    }
+});
+
+
+// ==========================================
+// 3. EXPRESS V5 SAFE CATCH-ALL MIDDLEWARE
+// ==========================================
+// By removing the string path completely, we bypass the path-to-regexp parser entirely!
+app.use((req, res, next) => {
+    // If a request hits here and isn't looking for an API, send index.html
+    if (req.accepts('html')) {
+        res.sendFile(path.join(__dirname, 'index.html'));
+        return;
+    }
+    next();
+});
+
+app.listen(PORT, () => {
+    console.log(`\n🚀 HMS Server Engine online and tracking database transactions at: http://localhost:${PORT}`);
+});
